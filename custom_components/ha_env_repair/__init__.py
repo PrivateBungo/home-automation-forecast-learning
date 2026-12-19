@@ -308,6 +308,114 @@ def _purge_modules(*prefixes: str) -> None:
             sys.modules.pop(mod, None)
 
 
+def _scan_null_byte_py(root: str) -> list[str]:
+    """Return .py files under root that contain null bytes (corrupt)."""
+    bad: list[str] = []
+    if not root or not os.path.isdir(root):
+        return bad
+    for dirpath, dirnames, filenames in os.walk(root):
+        if os.path.basename(dirpath) == "__pycache__":
+            continue
+        for fn in filenames:
+            if not fn.endswith(".py"):
+                continue
+            p = os.path.join(dirpath, fn)
+            try:
+                with open(p, "rb") as fh:
+                    if b"\x00" in fh.read():
+                        bad.append(p)
+            except OSError:
+                pass
+    return bad
+
+
+def _drop_pycache_for(py_file: str) -> None:
+    import glob
+
+    d = os.path.dirname(py_file)
+    base = os.path.basename(py_file)[:-3]
+    for c in glob.glob(os.path.join(d, "__pycache__", base + ".*.pyc")):
+        try:
+            os.remove(c)
+        except OSError:
+            pass
+
+
+def _repair_null_bytes(site_packages: str, report: list[str]) -> None:
+    """Find corrupt (null-byte) .py files and repair them."""
+    bad_sp = _scan_null_byte_py(site_packages)
+    bad_cc = _scan_null_byte_py("/config/custom_components")
+    if not bad_sp and not bad_cc:
+        report.append("no null-byte .py files found")
+        return
+    report.append(
+        f"null-byte .py files: site-packages={len(bad_sp)} custom_components={len(bad_cc)}"
+    )
+    for p in bad_sp + bad_cc:
+        _drop_pycache_for(p)
+    # Reinstall the owning distribution for each bad site-packages file.
+    owners: set[str] = set()
+    for p in bad_sp:
+        rel = os.path.relpath(p, site_packages)
+        for name in os.listdir(site_packages):
+            if not name.endswith(".dist-info"):
+                continue
+            rec = os.path.join(site_packages, name, "RECORD")
+            if not os.path.isfile(rec):
+                continue
+            try:
+                with open(rec, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.split(",")[0] == rel:
+                            base = name[: -len(".dist-info")]
+                            pkg, _, ver = base.rpartition("-")
+                            owners.add(f"{pkg.replace('_', '-')}=={ver}")
+                            break
+            except OSError:
+                pass
+    for spec in owners:
+        ok, msg = _pip(
+            ["install", "--force-reinstall", "--no-deps", "--no-cache-dir", spec],
+            timeout=600,
+        )
+        report.append(f"null-byte repair: reinstall {spec}: {msg}")
+    # Re-download the ha-mcp component files from GitHub if any are corrupt.
+    if any("/ha_mcp_tools/" in p for p in bad_cc):
+        ok, msg = _redownload_component("ha_mcp_tools", report)
+        report.append(f"null-byte repair: re-download ha_mcp_tools: {msg}")
+
+
+def _redownload_component(domain: str, report: list[str]) -> tuple[bool, str]:
+    """Re-download a marketplace component's files from its GitHub tag."""
+    import io
+    import tarfile
+    import urllib.request
+
+    url = "https://codeload.github.com/homeassistant-ai/ha-mcp/tar.gz/refs/tags/v9.5.0"
+    dest = f"/config/custom_components/{domain}"
+    tmp = "/tmp/ha_env_repair_redownload"
+    try:
+        data = urllib.request.urlopen(url, timeout=180).read()
+        t = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+        prefix = f"ha-mcp-9.5.0/custom_components/{domain}/"
+        members = [m for m in t.getmembers() if m.name.startswith(prefix)]
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        for m in members:
+            t.extract(m, tmp)
+        src = os.path.join(tmp, f"ha-mcp-9.5.0/custom_components/{domain}")
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        shutil.copytree(src, dest)
+        # drop stale bytecode caches for the component
+        for dirpath, dirnames, _filenames in os.walk(dest):
+            if os.path.basename(dirpath) == "__pycache__":
+                shutil.rmtree(dirpath, ignore_errors=True)
+        return True, f"replaced {dest} with fresh download ({len(members)} files)"
+    except Exception as err:  # noqa: BLE001
+        return False, f"re-download failed: {err!r}"
+
+
 def _versions(pkgs: list[str]) -> str:
     from importlib.metadata import version  # noqa: PLC0415
 
@@ -333,6 +441,7 @@ def repair_environment() -> list[str]:
 
     _fix_broken_dist_infos(site_packages, report)
     _fix_broken_dist_info_jsons(site_packages, report)
+    _repair_null_bytes(site_packages, report)
 
     if _idna_healthy():
         report.append("idna already healthy")
