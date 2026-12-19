@@ -164,8 +164,8 @@ def _idna_healthy() -> bool:
 def _pip(args: list[str], timeout: int = 300) -> tuple[bool, str]:
     """Run pip (or uv) with args. Returns (ok, description)."""
     attempts = [
-        [sys.executable, "-m", "pip", *args],
-        ["uv", "pip", "install", "--python", sys.executable, *args],
+        [sys.executable, "-m", "pip", "--no-cache-dir", *args],
+        ["uv", "pip", "install", "--python", sys.executable, "--no-cache-dir", *args],
     ]
     for cmd in attempts:
         try:
