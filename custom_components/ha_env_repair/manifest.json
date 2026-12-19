@@ -1,0 +1,11 @@
+{
+  "domain": "ha_env_repair",
+  "name": "HA Env Repair",
+  "codeowners": ["@PrivateBungo"],
+  "config_flow": true,
+  "documentation": "https://github.com/PrivateBungo/home-automation-forecast-learning",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/PrivateBungo/home-automation-forecast-learning/issues",
+  "version": "1.0.0"
+}
