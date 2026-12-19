@@ -50,7 +50,7 @@ ZHA_STACK_PINS = [
 SHIM_INIT = '''"""Repaired idna 3.11-compatible shim backed by the stdlib encodings.idna codec."""
 import codecs as _codecs
 
-__version__ = "3.11"
+__version__ = "3.21"
 unicode_version = "15.0.0"
 
 
@@ -198,12 +198,12 @@ def _write_idna_shim(site_packages: str) -> str:
     os.makedirs(pkg_dir, exist_ok=True)
     with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as fh:
         fh.write(SHIM_INIT)
-    dist_info = os.path.join(site_packages, "idna-3.11.dist-info")
+    dist_info = os.path.join(site_packages, "idna-3.21.dist-info")
     os.makedirs(dist_info, exist_ok=True)
     with open(os.path.join(dist_info, "METADATA"), "w", encoding="utf-8") as fh:
-        fh.write("Metadata-Version: 2.1\nName: idna\nVersion: 3.11\nSummary: repaired shim\n")
+        fh.write("Metadata-Version: 2.1\nName: idna\nVersion: 3.21\nSummary: repaired shim\n")
     with open(os.path.join(dist_info, "RECORD"), "w", encoding="utf-8") as fh:
-        fh.write("idna/__init__.py,,\nidna-3.11.dist-info/METADATA,,\nidna-3.11.dist-info/RECORD,,\n")
+        fh.write("idna/__init__.py,,\nidna-3.21.dist-info/METADATA,,\nidna-3.21.dist-info/RECORD,,\n")
     return f"wrote stdlib-backed idna shim into {pkg_dir}"
 
 
@@ -338,12 +338,14 @@ def repair_environment() -> list[str]:
         report.append("idna already healthy")
     else:
         report.append("idna is BROKEN (missing IDNAError/decode) -> repairing")
-        ok, msg = _pip(["install", "--force-reinstall", "--no-deps", "idna==3.11"])
-        report.append(f"pip install idna==3.11: {msg}")
+    # Normalize idna to 3.21: satisfies httpx2 2.14.0 (idna>=3.18) and
+    # ha-mcp 9.5.0 (idna<=3.21), and has IDNAError/decode for jsonschema.
+    ok, msg = _pip(["install", "--force-reinstall", "--no-deps", "idna==3.21"])
+    report.append(f"pip install idna==3.21: {msg}")
+    _purge_modules("idna")
+    if not _idna_healthy():
+        report.append(_write_idna_shim(site_packages))
         _purge_modules("idna")
-        if not _idna_healthy():
-            report.append(_write_idna_shim(site_packages))
-            _purge_modules("idna")
 
     try:
         import idna  # noqa: PLC0415
@@ -361,7 +363,7 @@ def repair_environment() -> list[str]:
     # Align the ZHA stack with the exact versions HA pins (fixes the zha-quirks
     # AssertionError caused by a mismatched zigpy), and normalize idna metadata.
     ok, msg = _pip(
-        ["install", "--force-reinstall", "--no-deps", "idna==3.11", *ZHA_STACK_PINS], timeout=600
+        ["install", "--force-reinstall", "--no-deps", "idna==3.21", *ZHA_STACK_PINS], timeout=600
     )
     report.append(f"align zha stack to HA pins: {msg}")
 
