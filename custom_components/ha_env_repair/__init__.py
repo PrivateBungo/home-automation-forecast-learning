@@ -364,6 +364,13 @@ def repair_environment() -> list[str]:
         ["install", "--force-reinstall", "--no-deps", "idna==3.11", *ZHA_STACK_PINS], timeout=600
     )
     report.append(f"align zha stack to HA pins: {msg}")
+
+    # The interrupted ha-mcp==9.5.0 install left the ha-mcp package files
+    # corrupted (null bytes) while its dist-info still claims 9.5.0, so HA
+    # considers the requirement satisfied and never repairs it. Force-reinstall.
+    ok, msg = _pip(["install", "--force-reinstall", "--no-deps", "ha-mcp==9.5.0"], timeout=600)
+    report.append(f"force-reinstall ha-mcp==9.5.0 (corrupt files): {msg}")
+    _purge_modules("ha_mcp", "ha-mcp")
     for pkg in ("zha", "zhaquirks", "zigpy", "bellows", "zigpy_znp", "jsonschema", "idna"):
         _purge_modules(pkg)
 
