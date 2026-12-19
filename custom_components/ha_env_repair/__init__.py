@@ -221,12 +221,63 @@ def _purge_modules(*prefixes: str) -> None:
             sys.modules.pop(mod, None)
 
 
+def _fix_broken_dist_infos(site_packages: str) -> list[str]:
+    """Repair dist-info dirs whose METADATA is missing/empty/corrupt.
+
+    A corrupt METADATA (e.g. suncalc-0.1.3.dist-info) makes uv/pip abort every
+    operation that scans installed-package metadata, which is what originally
+    broke the ha-mcp==9.5.0 install and left idna half-removed.
+    """
+    fixed: list[str] = []
+    if not site_packages or not os.path.isdir(site_packages):
+        return fixed
+    for name in os.listdir(site_packages):
+        if not name.endswith(".dist-info"):
+            continue
+        di = os.path.join(site_packages, name)
+        if not os.path.isdir(di):
+            continue
+        meta_path = os.path.join(di, "METADATA")
+        ok = False
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(200)
+                ok = head.startswith("Metadata-Version:")
+            except OSError:
+                ok = False
+        if ok:
+            continue
+        # derive Name/Version from the dist-info dir name: <name>-<version>.dist-info
+        base = name[: -len(".dist-info")]
+        if "-" in base:
+            pkg, ver = base.rsplit("-", 1)
+        else:
+            pkg, ver = base, "0.0.0"
+        pkg = pkg.replace("_", "-")
+        with open(meta_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Metadata-Version: 2.1\n"
+                f"Name: {pkg}\n"
+                f"Version: {ver}\n"
+                "Summary: repaired by ha_env_repair (METADATA was corrupt)\n"
+            )
+        fixed.append(f"{name}/METADATA")
+    return fixed
+
+
 def repair_environment() -> list[str]:
     """Repair idna and verify the ZHA import chain. Returns a report."""
     report: list[str] = []
     site_packages = _site_packages()
     report.append(f"site-packages: {site_packages or '<not found>'}")
     report.append(f"python: {sys.version.split()[0]} ({sys.executable})")
+
+    dist_fixed = _fix_broken_dist_infos(site_packages)
+    if dist_fixed:
+        report.append(f"repaired corrupt dist-info METADATA: {', '.join(dist_fixed)}")
+    else:
+        report.append("all dist-info METADATA files OK")
 
     if _idna_healthy():
         report.append("idna already healthy")
@@ -279,6 +330,18 @@ def repair_environment() -> list[str]:
             report.append(f"import OK: {mod}")
         except Exception as err:  # noqa: BLE001
             report.append(f"import FAILED: {mod}: {err!r}")
+
+    # Verify pip can now scan installed-package metadata (this is what uv broke on)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "list", "--format=freeze"],
+            capture_output=True, text=True, timeout=120,
+        )
+        report.append(f"pip list rc={proc.returncode} packages={len(proc.stdout.splitlines())}")
+        if proc.returncode != 0:
+            report.append(f"pip list stderr tail: {(proc.stderr or '')[-200:]}")
+    except Exception as err:  # noqa: BLE001
+        report.append(f"pip list failed to run: {err}")
     return report
 
 
