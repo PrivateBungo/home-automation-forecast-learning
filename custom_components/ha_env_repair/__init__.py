@@ -235,6 +235,40 @@ def _broken_dist_infos(site_packages: str) -> list[tuple[str, str]]:
     return broken
 
 
+def _fix_broken_dist_info_jsons(site_packages: str, report: list[str]) -> None:
+    """Remove empty/corrupt *.json files inside dist-info dirs.
+
+    uv parses direct_url.json when scanning installed packages; an empty file
+    makes every uv operation abort with 'EOF while parsing a value'.
+    """
+    import json as _json
+
+    if not site_packages or not os.path.isdir(site_packages):
+        return
+    removed: list[str] = []
+    for name in os.listdir(site_packages):
+        if not name.endswith(".dist-info"):
+            continue
+        di = os.path.join(site_packages, name)
+        if not os.path.isdir(di):
+            continue
+        for fname in os.listdir(di):
+            if not fname.endswith(".json"):
+                continue
+            fpath = os.path.join(di, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    _json.load(fh)
+            except Exception:  # noqa: BLE001
+                try:
+                    os.remove(fpath)
+                    removed.append(f"{name}/{fname}")
+                except OSError:
+                    pass
+    if removed:
+        report.append(f"removed corrupt dist-info JSON files: {', '.join(removed)}")
+
+
 def _write_metadata(site_packages: str, pkg: str, ver: str, dirname: str) -> None:
     di = os.path.join(site_packages, dirname)
     if os.path.isfile(di):
@@ -298,6 +332,7 @@ def repair_environment() -> list[str]:
     )
 
     _fix_broken_dist_infos(site_packages, report)
+    _fix_broken_dist_info_jsons(site_packages, report)
 
     if _idna_healthy():
         report.append("idna already healthy")
@@ -324,8 +359,10 @@ def repair_environment() -> list[str]:
         return report
 
     # Align the ZHA stack with the exact versions HA pins (fixes the zha-quirks
-    # AssertionError caused by a mismatched zigpy).
-    ok, msg = _pip(["install", "--force-reinstall", "--no-deps", *ZHA_STACK_PINS], timeout=600)
+    # AssertionError caused by a mismatched zigpy), and normalize idna metadata.
+    ok, msg = _pip(
+        ["install", "--force-reinstall", "--no-deps", "idna==3.11", *ZHA_STACK_PINS], timeout=600
+    )
     report.append(f"align zha stack to HA pins: {msg}")
     for pkg in ("zha", "zhaquirks", "zigpy", "bellows", "zigpy_znp", "jsonschema", "idna"):
         _purge_modules(pkg)
