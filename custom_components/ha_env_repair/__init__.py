@@ -1,20 +1,20 @@
 """HA Env Repair: fix a broken Python environment inside the HA core container.
 
-Root cause this repairs: a failed `pip`/`uv` install (ha-mcp==9.5.0) left the
-`idna` package in site-packages in a broken state (module imports but has no
-IDNAError/decode attributes). That makes `import jsonschema` raise
-AttributeError, which in turn makes `homeassistant.components.zha` (and
-hassio, mcp, ha_mcp_tools) fail to import, so the ZHA config entry stays
-NOT_LOADED after every reboot.
+Root cause this repairs: a failed `uv`/`pip` install of ha-mcp==9.5.0 left
+site-packages broken (corrupt dist-info METADATA for suncalc/platformdirs/idna;
+the `idna` package itself half-removed). That made `import jsonschema` raise
+AttributeError (idna.IDNAError missing), so `homeassistant.components.zha`
+(plus hassio, mcp, ha_mcp_tools) could not be imported and the ZHA config
+entry stayed NOT_LOADED after every reboot. It also left the zigpy/zha-quirks
+stack misaligned, which makes zha-quirks raise AssertionError during setup.
 
 The repair:
-1. Try `pip install --force-reinstall --no-deps idna==3.11` (best effort).
-2. If idna is still broken, replace site-packages/idna with a small
-   stdlib-backed shim that provides the full top-level idna 3.x surface
-   (IDNAError, encode, decode, ...).
-3. Purge idna/jsonschema from sys.modules and verify the exact import chain
-   that ZHA needs (`zha.application.const` -> bellows -> zigpy -> jsonschema).
-4. Reload config entries that were broken by the import failure.
+1. Reinstall any package whose dist-info METADATA is corrupt (pip force-reinstall,
+   manual METADATA rewrite as fallback).
+2. Force-reinstall idna==3.11 if idna is broken (missing IDNAError/decode).
+3. Force-align the ZHA stack to the exact versions HA 2026.12.2 pins.
+4. Verify imports (jsonschema, zigpy, bellows, zha, zhaquirks) and report.
+5. After delays, reload config entries stuck in SETUP_ERROR/SETUP_RETRY.
 """
 
 from __future__ import annotations
@@ -27,18 +27,27 @@ import sys
 import sysconfig
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-SHIM_INIT = '''"""Repaired idna 3.11-compatible shim backed by the stdlib encodings.idna codec.
+# Exact pins from home-assistant/core 2026.12.2 zha manifest + zha 2.5.2 deps.
+ZHA_STACK_PINS = [
+    "zha==2.5.2",
+    "zha-quirks==2.5.1",
+    "zigpy==2.5.2",
+    "bellows==1.3.0",
+    "zigpy-znp==1.1.2",
+    "zigpy-deconz==1.1.2",
+    "zigpy-xbee==0.22.0",
+    "zigpy-zigate==0.14.0",
+    "zigpy-ziggurat==1.3.0",
+]
 
-Written by the ha_env_repair custom component after the original idna package
-was left broken by a failed pip install. Provides the attributes that
-jsonschema / aiohttp / hassio import at module load time.
-"""
+SHIM_INIT = '''"""Repaired idna 3.11-compatible shim backed by the stdlib encodings.idna codec."""
 import codecs as _codecs
 
 __version__ = "3.11"
@@ -89,61 +98,44 @@ def check_label(label, uts46=False):
 
 
 def check_hyphen_ok(label, uts46=False):
-    """Check hyphen placement (no-op)."""
     return True
 
 
 def check_bidi(label, uts46=False):
-    """Check bidi rules (no-op)."""
     return True
 
 
 def check_initial_combiner(label, uts46=False):
-    """Check initial combiner (no-op)."""
     return True
 
 
 def check_nfc(s, uts46=False):
-    """Check NFC (no-op)."""
     return True
 
 
 def valid_contextj(label, uts46=False):
-    """Check contextj (no-op)."""
     return True
 
 
 def valid_contexto(label, uts46=False):
-    """Check contexto (no-op)."""
     return True
 
 
 def valid_label_length(label, uts46=False):
-    """Check label length (no-op)."""
     return True
 
 
 def valid_string_length(label, uts46=False):
-    """Check string length (no-op)."""
     return True
 
 
 def uts46_remap(s, std3_rules=False, transitional=False):
-    """UTS46 remap (identity fallback)."""
     return s
 
 
 def intranges_contain(cp, ranges):
-    """Check if codepoint is in ranges (conservative no-op)."""
     return False
 '''
-
-DIST_INFO_METADATA = (
-    "Metadata-Version: 2.1\n"
-    "Name: idna\n"
-    "Version: 3.11\n"
-    "Summary: Internationalized Domain Names in Applications (repaired shim)\n"
-)
 
 
 def _site_packages() -> str:
@@ -169,28 +161,28 @@ def _idna_healthy() -> bool:
     return hasattr(idna, "IDNAError") and hasattr(idna, "decode") and hasattr(idna, "encode")
 
 
-def _pip_install(spec: str) -> tuple[bool, str]:
-    """Best-effort pip install of spec. Returns (ok, description)."""
+def _pip(args: list[str], timeout: int = 300) -> tuple[bool, str]:
+    """Run pip (or uv) with args. Returns (ok, description)."""
     attempts = [
-        [sys.executable, "-m", "pip", "install", "--force-reinstall", "--no-deps", spec],
-        ["uv", "pip", "install", "--python", sys.executable, "--no-deps", spec],
+        [sys.executable, "-m", "pip", *args],
+        ["uv", "pip", "install", "--python", sys.executable, *args],
     ]
     for cmd in attempts:
         try:
             proc = subprocess.run(  # noqa: S603
-                cmd, capture_output=True, text=True, timeout=180
+                cmd, capture_output=True, text=True, timeout=timeout
             )
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("repair: %s failed to start: %s", cmd[0], err)
             continue
         if proc.returncode == 0:
-            return True, f"`{' '.join(cmd[:4])} ...` rc=0"
-        tail = (proc.stderr or proc.stdout or "")[-200:].replace("\n", " ")
+            return True, f"`{cmd[0]} {' '.join(args[:3])} ...` rc=0"
+        tail = (proc.stderr or proc.stdout or "")[-250:].replace("\n", " ")
         _LOGGER.warning("repair: %s rc=%s: %s", cmd[0], proc.returncode, tail)
     return False, "all install attempts failed"
 
 
-def _write_shim(site_packages: str) -> str:
+def _write_idna_shim(site_packages: str) -> str:
     """Replace the broken idna package in site-packages with the shim."""
     for name in os.listdir(site_packages):
         if name == "idna" or name.startswith(("idna-", "idna_")):
@@ -209,10 +201,71 @@ def _write_shim(site_packages: str) -> str:
     dist_info = os.path.join(site_packages, "idna-3.11.dist-info")
     os.makedirs(dist_info, exist_ok=True)
     with open(os.path.join(dist_info, "METADATA"), "w", encoding="utf-8") as fh:
-        fh.write(DIST_INFO_METADATA)
+        fh.write("Metadata-Version: 2.1\nName: idna\nVersion: 3.11\nSummary: repaired shim\n")
     with open(os.path.join(dist_info, "RECORD"), "w", encoding="utf-8") as fh:
         fh.write("idna/__init__.py,,\nidna-3.11.dist-info/METADATA,,\nidna-3.11.dist-info/RECORD,,\n")
     return f"wrote stdlib-backed idna shim into {pkg_dir}"
+
+
+def _broken_dist_infos(site_packages: str) -> list[tuple[str, str]]:
+    """Return [(name, version)] for dist-info entries with invalid METADATA."""
+    broken: list[tuple[str, str]] = []
+    if not site_packages or not os.path.isdir(site_packages):
+        return broken
+    for name in os.listdir(site_packages):
+        if not name.endswith(".dist-info"):
+            continue
+        di = os.path.join(site_packages, name)
+        meta_path = os.path.join(di, "METADATA") if os.path.isdir(di) else None
+        valid = False
+        if meta_path and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8", errors="replace") as fh:
+                    content = fh.read()
+                valid = content.startswith("Metadata-Version:") and "\nName:" in content
+            except OSError:
+                valid = False
+        if not valid:
+            base = name[: -len(".dist-info")]
+            if "-" in base:
+                pkg, ver = base.rsplit("-", 1)
+            else:
+                pkg, ver = base, "0.0.0"
+            broken.append((pkg.replace("_", "-"), ver))
+    return broken
+
+
+def _write_metadata(site_packages: str, pkg: str, ver: str, dirname: str) -> None:
+    di = os.path.join(site_packages, dirname)
+    if os.path.isfile(di):
+        os.remove(di)
+    os.makedirs(di, exist_ok=True)
+    with open(os.path.join(di, "METADATA"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "Metadata-Version: 2.1\n"
+            f"Name: {pkg}\n"
+            f"Version: {ver}\n"
+            "Summary: repaired by ha_env_repair\n"
+        )
+
+
+def _fix_broken_dist_infos(site_packages: str, report: list[str]) -> None:
+    """Reinstall packages with corrupt dist-info; fall back to rewriting METADATA."""
+    broken = _broken_dist_infos(site_packages)
+    if not broken:
+        report.append("all dist-info METADATA files OK")
+        return
+    for pkg, ver in broken:
+        ok, msg = _pip(["install", "--force-reinstall", "--no-deps", f"{pkg}=={ver}"])
+        report.append(f"dist-info repair {pkg}=={ver}: {msg}")
+    still = _broken_dist_infos(site_packages)
+    for pkg, ver in still:
+        for name in os.listdir(site_packages):
+            if name == f"{pkg.replace('-', '_')}-{ver}.dist-info" or name.startswith(
+                f"{pkg.replace('-', '_')}-{ver}.dist-info"
+            ):
+                _write_metadata(site_packages, pkg, ver, name)
+                report.append(f"manually rewrote METADATA for {name}")
 
 
 def _purge_modules(*prefixes: str) -> None:
@@ -221,73 +274,40 @@ def _purge_modules(*prefixes: str) -> None:
             sys.modules.pop(mod, None)
 
 
-def _fix_broken_dist_infos(site_packages: str) -> list[str]:
-    """Repair dist-info dirs whose METADATA is missing/empty/corrupt.
+def _versions(pkgs: list[str]) -> str:
+    from importlib.metadata import version  # noqa: PLC0415
 
-    A corrupt METADATA (e.g. suncalc-0.1.3.dist-info) makes uv/pip abort every
-    operation that scans installed-package metadata, which is what originally
-    broke the ha-mcp==9.5.0 install and left idna half-removed.
-    """
-    fixed: list[str] = []
-    if not site_packages or not os.path.isdir(site_packages):
-        return fixed
-    for name in os.listdir(site_packages):
-        if not name.endswith(".dist-info"):
-            continue
-        di = os.path.join(site_packages, name)
-        if not os.path.isdir(di):
-            continue
-        meta_path = os.path.join(di, "METADATA")
-        ok = False
-        if os.path.isfile(meta_path):
-            try:
-                with open(meta_path, "r", encoding="utf-8", errors="replace") as fh:
-                    head = fh.read(200)
-                ok = head.startswith("Metadata-Version:")
-            except OSError:
-                ok = False
-        if ok:
-            continue
-        # derive Name/Version from the dist-info dir name: <name>-<version>.dist-info
-        base = name[: -len(".dist-info")]
-        if "-" in base:
-            pkg, ver = base.rsplit("-", 1)
-        else:
-            pkg, ver = base, "0.0.0"
-        pkg = pkg.replace("_", "-")
-        with open(meta_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                "Metadata-Version: 2.1\n"
-                f"Name: {pkg}\n"
-                f"Version: {ver}\n"
-                "Summary: repaired by ha_env_repair (METADATA was corrupt)\n"
-            )
-        fixed.append(f"{name}/METADATA")
-    return fixed
+    out = []
+    for p in pkgs:
+        try:
+            out.append(f"{p}={version(p)}")
+        except Exception:  # noqa: BLE001
+            out.append(f"{p}=<not installed>")
+    return " ".join(out)
 
 
 def repair_environment() -> list[str]:
-    """Repair idna and verify the ZHA import chain. Returns a report."""
+    """Repair site-packages and verify the ZHA import chain. Returns a report."""
     report: list[str] = []
     site_packages = _site_packages()
     report.append(f"site-packages: {site_packages or '<not found>'}")
     report.append(f"python: {sys.version.split()[0]} ({sys.executable})")
+    report.append(
+        "versions before: "
+        + _versions(["idna", "jsonschema", "zha", "zha-quirks", "zigpy", "bellows", "suncalc"])
+    )
 
-    dist_fixed = _fix_broken_dist_infos(site_packages)
-    if dist_fixed:
-        report.append(f"repaired corrupt dist-info METADATA: {', '.join(dist_fixed)}")
-    else:
-        report.append("all dist-info METADATA files OK")
+    _fix_broken_dist_infos(site_packages, report)
 
     if _idna_healthy():
         report.append("idna already healthy")
     else:
         report.append("idna is BROKEN (missing IDNAError/decode) -> repairing")
-        ok, msg = _pip_install("idna==3.11")
+        ok, msg = _pip(["install", "--force-reinstall", "--no-deps", "idna==3.11"])
         report.append(f"pip install idna==3.11: {msg}")
         _purge_modules("idna")
         if not _idna_healthy():
-            report.append(_write_shim(site_packages))
+            report.append(_write_idna_shim(site_packages))
             _purge_modules("idna")
 
     try:
@@ -303,27 +323,34 @@ def repair_environment() -> list[str]:
         report.append(f"FATAL: import idna still fails: {err!r}")
         return report
 
+    # Align the ZHA stack with the exact versions HA pins (fixes the zha-quirks
+    # AssertionError caused by a mismatched zigpy).
+    ok, msg = _pip(["install", "--force-reinstall", "--no-deps", *ZHA_STACK_PINS], timeout=600)
+    report.append(f"align zha stack to HA pins: {msg}")
+    for pkg in ("zha", "zhaquirks", "zigpy", "bellows", "zigpy_znp", "jsonschema", "idna"):
+        _purge_modules(pkg)
+
+    report.append(
+        "versions after: "
+        + _versions(["idna", "jsonschema", "zha", "zha-quirks", "zigpy", "bellows", "suncalc"])
+    )
+
     _purge_modules("jsonschema")
     try:
         import jsonschema  # noqa: PLC0415
 
         report.append(f"jsonschema import OK: {getattr(jsonschema, '__version__', '?')}")
     except Exception as err:  # noqa: BLE001
-        report.append(f"jsonschema import FAILED: {err!r}; trying reinstall")
-        ok, msg = _pip_install("jsonschema==4.25.1")
-        report.append(f"pip install jsonschema==4.25.1: {msg}")
-        _purge_modules("jsonschema")
-        try:
-            import jsonschema  # noqa: PLC0415
+        report.append(f"FATAL: jsonschema import failed: {err!r}")
+        return report
 
-            report.append(f"jsonschema import OK after reinstall: {getattr(jsonschema, '__version__', '?')}")
-        except Exception as err2:  # noqa: BLE001
-            report.append(f"FATAL: jsonschema still broken: {err2!r}")
-            return report
-
-    # Exact chain that failed for ZHA: homeassistant.components.zha ->
-    # zha pkg -> bellows -> zigpy -> zigpy.ota.providers -> jsonschema -> idna
-    for mod in ("zigpy.ota.providers", "bellows.zigbee.application", "zha.application.const"):
+    for mod in (
+        "zigpy.ota.providers",
+        "bellows.zigbee.application",
+        "zha.application.const",
+        "zhaquirks",
+        "zhaquirks.develco.smoke_alarm_us",
+    ):
         _purge_modules(mod.split(".")[0])
         try:
             __import__(mod)
@@ -331,15 +358,12 @@ def repair_environment() -> list[str]:
         except Exception as err:  # noqa: BLE001
             report.append(f"import FAILED: {mod}: {err!r}")
 
-    # Verify pip can now scan installed-package metadata (this is what uv broke on)
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "pip", "list", "--format=freeze"],
             capture_output=True, text=True, timeout=120,
         )
         report.append(f"pip list rc={proc.returncode} packages={len(proc.stdout.splitlines())}")
-        if proc.returncode != 0:
-            report.append(f"pip list stderr tail: {(proc.stderr or '')[-200:]}")
     except Exception as err:  # noqa: BLE001
         report.append(f"pip list failed to run: {err}")
     return report
@@ -363,32 +387,33 @@ async def _run_repair_and_report(hass: HomeAssistant) -> None:
     except Exception as err:  # noqa: BLE001
         _LOGGER.warning("repair: persistent_notification failed: %s", err)
 
-    # Reload the entries that were stuck because of the import failure.
+
+@callback
+def _retry_stuck_entries(hass: HomeAssistant, delay: int, now=None) -> None:  # noqa: ANN001
+    """Reload entries stuck in SETUP_ERROR/SETUP_RETRY; reschedule a few times."""
     for domain in ("zha", "hassio", "ha_mcp_tools", "mcp"):
         for entry in hass.config_entries.async_entries(domain):
-            if entry.state in (
-                ConfigEntryState.SETUP_ERROR,
-                ConfigEntryState.SETUP_RETRY,
-                ConfigEntryState.NOT_LOADED,
-            ):
+            if entry.state in (ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY):
                 _LOGGER.warning(
-                    "repair: reloading %s entry %s (was %s)", domain, entry.entry_id, entry.state
+                    "repair: retrying %s entry %s (state %s)",
+                    domain, entry.entry_id, entry.state,
                 )
-                try:
-                    await hass.config_entries.async_reload(entry.entry_id)
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("repair: reload of %s failed: %s", entry.entry_id, err)
+                hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+    if delay < 300:
+        async_call_later(hass, 120, lambda n: _retry_stuck_entries(hass, delay + 120, n))
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up via YAML (not used; kept for completeness)."""
     await _run_repair_and_report(hass)
+    async_call_later(hass, 30, lambda n: _retry_stuck_entries(hass, 30, n))
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Run the repair when the config entry is created."""
     await _run_repair_and_report(hass)
+    async_call_later(hass, 30, lambda n: _retry_stuck_entries(hass, 30, n))
     return True
 
 
